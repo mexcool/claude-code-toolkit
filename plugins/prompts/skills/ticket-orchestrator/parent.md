@@ -6,7 +6,7 @@ For an explicit handoff of a single ticket to a separate lead, use only [Startin
 
 ## Setup
 
-If the parent's pane context is missing, recover it using the parent's thread title and the checks in [Setup](SKILL.md#setup).
+Verify the parent's pane context using its thread title and the checks in [Setup](SKILL.md#setup).
 
 One folder for the group, `~/ticket-orchestrator/<PARENT>-meta/`:
 
@@ -33,13 +33,15 @@ One file for each lead; it is the lead's only context, so state what you already
 
 ## Starting a lead
 
+Use the current client's verified mux context from [Setup](SKILL.md#setup).
+
 Each lead defaults to the parent's CLI. Honor the user's CLI and model choices. Start a Claude lead from the repo with the launch command in `ORCH_CLAUDE_CMD` when set or `claude` otherwise. Add `--worktree --model fable -n <t>-lead`. For a Codex lead, create a clean `git worktree` before launch and start from that directory with the launch command in `ORCH_CODEX_CMD` and the model from [Model selection](SKILL.md#model-selection). Codex's `--worktree` flag requires a local session.
 
 | Multiplexer | Start |
 |---|---|
 | herdr TUI | Create a tab with `herdr tab create --cwd <launch-dir> --label <t>-lead` and use its root pane. |
 | Rex | Start a shell with `rex new <t>-lead --cwd <launch-dir> --json`. Use the returned block and set `REX_SESSION` to the new session for calls targeting the lead. |
-| herdr app | Start a shell with `hc run --bg --outlive-parent --name <t>-lead --cwd <launch-dir> --json` and use its address. |
+| herdr app | Read the parent's `herdr.space` label with `hc get <parent> --json`. Start a shell with `hc run --bg --outlive-parent --name <t>-lead --cwd <launch-dir> --label herdr.space=<space> --label herdr.tab=<new-tab-id> --json` and use its address. For the tab id, prefix 32 random hex digits with `tb`. |
 
 Run `mux.sh start <pane> <t>-lead <cli> "<launch command>"` and send the request once the lead is ready. Pass the ticket and constraints in plain text, for example `Use the ticket-orchestrator skill on PROJ-123`. For a supervised run, append `You are the ticket lead. Brief from the parent: <absolute path>` and put role overrides in that brief. The child starts its own workers. For a single-ticket handoff, direct the user to the new lead's tab.
 

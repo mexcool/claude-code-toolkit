@@ -9,6 +9,7 @@ set -o pipefail
 usage() {
   cat >&2 <<'EOF'
 usage: mux.sh <command> [args]
+  app-lead <thread-title> <worktree>       print the matching Codex terminal in the Herdr app
   columns <cwd>                            two more equal columns right of this pane; prints their ids
   split-below <pane> <cwd>                 a pane below <pane>; prints its id
   start <pane> <name> claude|codex <cmd>   type <cmd> into the pane's shell, wait until the agent is ready, name it
@@ -85,6 +86,35 @@ rex_mux() {
 
 # herdr-core (hc): terminal addresses (t11) stand in for pane ids. hc can't rename a terminal, so the
 # worker's name is a label, mux.name=<name>, and every <agent> resolves through it.
+hc_app_lead() {
+  local worktree=${2%/} addresses address matches
+  command -v hc >/dev/null || return 1
+  addresses=$(hc ls --json | jq -r '.terminals[] | select(.state == "live" and .agent == "codex") | .address') || return 2
+  # A full title identifies the worktree even when the terminal was opened elsewhere.
+  matches=$(
+    for address in $addresses; do
+      hc get "$address" --json || exit 2
+    done | jq -sr --arg heading "$1 | " --arg name "${worktree##*/}" --arg cwd "$worktree" '
+      .[] | select(.state == "live" and .status.app? == "codex")
+      | select((.labels["herdr.space"] // "") != "" and (.labels["herdr.tab"] // "") != "")
+      | (.title // "" | sub("^[\u2800-\u28ff] "; "")) as $title
+      | select($title | startswith($heading))
+      | ($title | ltrimstr($heading)) as $shown
+      | select($shown == $name or (
+          ($shown | endswith("..."))
+          and ($name | startswith($shown | rtrimstr("...")))
+          and (.cwd == $cwd or .foreground.cwd? == $cwd)
+        ))
+      | .address
+    '
+  ) || return 2
+  case $matches in
+    '') return 1 ;;
+    *$'\n'*) printf 'mux: multiple Herdr app terminals match %s (%s)\n' "$1" "${matches//$'\n'/, }" >&2; return 2 ;;
+    *) printf '%s\n' "$matches" ;;
+  esac
+}
+
 hc_addr() {
   local address
   if [[ $1 =~ ^([a-z0-9_-]+/)?t[0-9a-z]+$ ]]; then
@@ -95,10 +125,18 @@ hc_addr() {
   hc ls --json --label "mux.name=$1" | jq -er '.terminals[0].address' || { echo "mux: no terminal named $1" >&2; return 1; }
 }
 
-hc_shell() { # <cwd>: a plain shell next to the lead, in the lead's app tab when the lead has one
-  local labels=() l
-  while read -r l; do labels+=(--label "$l"); done < <(hc get "$HC_TERMINAL_ID" --json |
-    jq -r '(.labels // {}) | to_entries[] | select(.key == "herdr.space" or .key == "herdr.tab") | "\(.key)=\(.value)"')
+hc_tab_labels() {
+  hc get "$HC_TERMINAL_ID" --json | jq -er '
+    select(.state == "live") | .labels | [."herdr.space", ."herdr.tab"]
+    | select(all(.[]; type == "string" and length > 0))
+    | "herdr.space=\(.[0])", "herdr.tab=\(.[1])"
+  ' || { echo "mux: $HC_TERMINAL_ID needs both Herdr app tab labels" >&2; return 1; }
+}
+
+hc_shell() { # <cwd>: a plain shell in the lead's app tab
+  local labels=() tab_labels label
+  tab_labels=$(hc_tab_labels) || return
+  while IFS= read -r label; do labels+=(--label "$label"); done <<< "$tab_labels"
   hc run --bg --json --cwd "$1" --outlive-parent --no-notify "${labels[@]}" | jq -er .address
 }
 
@@ -134,7 +172,7 @@ hc_mux() {
     # hc can't rename an app tab or pane, and herdr-app runs only on the machine with the window.
     # The tab-names mod in that window renames the tab from the tab.name label, and each pane from
     # its pane.name label (herdr-extensions; pane names need Herdr 0.1.17).
-    name-self) hc label "$HC_TERMINAL_ID" "mux.name=$2" "tab.name=$3" "pane.name=$2" >/dev/null ;;
+    name-self) hc_tab_labels >/dev/null && hc label "$HC_TERMINAL_ID" "mux.name=$2" "tab.name=$3" "pane.name=$2" >/dev/null ;;
     # With a sender terminal, hc prefixes the text, so /rename becomes a prompt.
     send) t=$(hc_addr "$2") && env -u HC_TERMINAL_ID hc send "$t" "$3" ;;
     prompt) # a send to a blocked terminal fails without --force: the wanted refusal
@@ -164,7 +202,10 @@ hc_mux() {
   esac
 }
 
-if [[ ${HERDR_ENV:-} == 1 ]]; then herdr_mux "$@"
+if [[ $1 == app-lead ]]; then
+  (($# == 3)) || usage
+  hc_app_lead "$2" "$3"
+elif [[ ${HERDR_ENV:-} == 1 ]]; then herdr_mux "$@"
 elif [[ -n $S ]]; then rex_mux "$@"
 elif [[ -n ${HC_TERMINAL_ID:-} ]]; then hc_mux "$@"
 else echo "mux: run inside herdr (HERDR_ENV=1), Rex (REX_SESSION) or the herdr app (HC_TERMINAL_ID)" >&2; exit 1; fi
