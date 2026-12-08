@@ -1,7 +1,7 @@
 ---
 name: agent-sessions
 description: "Find, search, and resume Claude Code and Codex agent sessions after a terminal or multiplexer dies. Use when asked to recover lost agents, find which session worked on a ticket or PR, list what ran recently, or produce copy-paste commands to cd into a worktree and resume the right session."
-version: 0.3.0
+version: 0.3.1
 ---
 
 # Agent Sessions
@@ -97,7 +97,7 @@ Learned the hard way; each one produced a wrong answer first.
 
 **The slug is the *start* cwd, not the work cwd.** A session that began in the repo root and later moved into a worktree (`claude --worktree` does this) still files under the root's slug, while its transcript records the worktree. Resume from the start cwd; the printed `cd` already walks up to it. Conversely a worktree-slugged session whose directory was since deleted still resumes — from the parent repo.
 
-**CRASHED means "did not exit cleanly".** Reboots, OOM kills and force-closed panes all leave the pid file behind. Within a normal window that is the crash being recovered; widen `--hours` a lot and old force-closed tabs show up too. A session resumed and used after the reboot that killed it drops out. That check needs Linux, which can recover past boot times from the files. When the multiplexer died but the machine did not, a later resume is invisible, so check `last:`. Codex keeps no such record; its lost sessions stay under RESUMABLE.
+**CRASHED means "did not exit cleanly".** Reboots, OOM kills and force-closed panes all leave the pid file behind. Within a normal window that is the crash being recovered; widen `--hours` a lot and old force-closed tabs show up too. A session resumed and used after the restart that killed it drops out. Each file records its pid namespace, which changes on every reboot and every container restart, so the next namespace marks when the old one ended. A container restart leaves the kernel's boot time unchanged, so boot time can't mark it. When only the multiplexer died and the machine or container kept running, a later resume is invisible, so check `last:`. Codex keeps no such record; its lost sessions stay under RESUMABLE.
 
 **`--hours` counts from a session's last activity, not from the crash.** Agents idle over a weekend before the machine went down need `--hours 72` or more to show up.
 

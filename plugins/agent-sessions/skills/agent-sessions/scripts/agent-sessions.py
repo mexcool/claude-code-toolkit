@@ -278,22 +278,25 @@ def _pid_alive(pid: int, proc_start: str | None) -> bool:
     return not proc_start or fields[19] == proc_start  # field 22: starttime
 
 
-def _booted(info: dict) -> float | None:
-    """When the machine that ran this process booted: its start time minus the
-    uptime it started at (Linux `procStart` counts clock ticks since boot)."""
-    if not Path("/proc/self").exists():
-        return None
+def _run_start() -> float | None:
+    """When the current pid namespace began: its pid 1's start, which is the boot on
+    a plain machine and the container's start in a container."""
     try:
-        return info["startedAt"] / 1000 - int(info["procStart"]) / os.sysconf("SC_CLK_TCK")
-    except (KeyError, ValueError):
+        ticks = int(Path("/proc/1/stat").read_text().rsplit(")", 1)[1].split()[19])
+        stat = Path("/proc/stat").read_text()
+        btime = float(re.search(r"^btime (\d+)", stat, re.MULTILINE).group(1))
+    except (OSError, AttributeError, ValueError, IndexError):
         return None
+    return btime + ticks / os.sysconf("SC_CLK_TCK")
 
 
 def _crashed() -> dict[str, dict]:
     """Session id -> its newest ~/.claude/sessions entry, when that process is gone.
 
-    `died_by` is the first reboot after the process started, when known: a session
-    written to after it was resumed since, and is no longer lost."""
+    `pidDomain` names the pid namespace a process ran in, and a new one starts on
+    every reboot and every container restart. `died_by` is when the run after the
+    process's own began: a session written to after that was resumed since, and is
+    no longer lost."""
     infos = []
     for f in CLAUDE_PIDS.glob("*.json"):
         try:
@@ -303,23 +306,21 @@ def _crashed() -> dict[str, dict]:
         if isinstance(info, dict) and {"sessionId", "startedAt", "pid"} <= info.keys():
             infos.append(info)
 
-    boots = [b for b in map(_booted, infos) if b]
-    try:  # the current boot, which no surviving file may have seen start
-        stat = Path("/proc/stat").read_text()
-        boots.append(float(re.search(r"^btime (\d+)", stat, re.MULTILINE).group(1)))
-    except (OSError, AttributeError):
-        pass
-    boots.sort()
+    starts: dict[str, float] = {}  # pid namespace -> its first agent's start
+    for i in infos:
+        if dom := i.get("pidDomain"):
+            starts[dom] = min(starts.get(dom, i["startedAt"]), i["startedAt"])
+    runs = sorted(t / 1000 for t in starts.values())
+    if now := _run_start():  # the current run, which may have no agent yet
+        runs = sorted([*runs, now])
 
     newest = {i["sessionId"]: i for i in sorted(infos, key=lambda i: i["startedAt"])}
     out = {}
     for sid, info in newest.items():
         if _pid_alive(int(info["pid"]), info.get("procStart")):
             continue
-        b = _booted(info)
-        # Estimates trail the real boot by the process's startup lag (up to minutes
-        # when a multiplexer relaunches many at once); real reboots are far apart.
-        info["died_by"] = next((x for x in boots if b and x > b + 3600), None)
+        own = starts.get(info.get("pidDomain"))
+        info["died_by"] = next((r for r in runs if own and r > own / 1000), None)
         out[sid] = info
     return out
 
@@ -416,7 +417,7 @@ def list_sessions(
         info = stale.get(s.sid)
         if s.pid or not info:
             continue
-        if info["died_by"] and s.mtime > info["died_by"]:  # resumed after that reboot
+        if info["died_by"] and s.mtime > info["died_by"]:  # resumed in a later run
             continue
         s.crashed = info
 
