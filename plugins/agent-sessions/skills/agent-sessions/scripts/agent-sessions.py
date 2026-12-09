@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["typer>=0.15"]
+# dependencies = ["typer>=0.15", "zstandard"]
 # ///
 """
 Find, search, and resume Claude Code + Codex agent sessions.
@@ -13,6 +13,7 @@ Transcript layout:
   Claude  ~/.claude/projects/<slugified-start-cwd>/<session-uuid>.jsonl
           subagents nest under <session-uuid>/subagents/agent-<id>.jsonl
   Codex   ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<session-id>.jsonl
+          (.jsonl.zst once Codex compresses it, after about a week)
 
 Claude also writes ~/.claude/sessions/<pid>.json per interactive process and
 deletes it on a clean exit, so a file whose pid is gone marks a crashed session.
@@ -23,15 +24,18 @@ read and the last user turn from a bounded tail read. Nothing loads whole.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import typer
+import zstandard
 
 app = typer.Typer(
     add_completion=False,
@@ -41,6 +45,7 @@ app = typer.Typer(
 
 CLAUDE_ROOT = Path.home() / ".claude" / "projects"
 CLAUDE_PIDS = Path.home() / ".claude" / "sessions"
+CODEX_INDEX = Path.home() / ".codex" / "session_index.jsonl"  # id -> thread_name
 CODEX_ROOTS = [
     Path.home() / ".codex" / "sessions",
     Path.home() / ".codex" / "archived_sessions",
@@ -50,6 +55,9 @@ CODEX_ROOTS = [
 # these CLIs through wrapper aliases (extra flags, a different auth env, ...).
 CLAUDE_CMD = os.environ.get("AGENT_SESSIONS_CLAUDE_CMD", "claude")
 CODEX_CMD = os.environ.get("AGENT_SESSIONS_CODEX_CMD", "codex")
+# Inside the herdr app Codex must run its commands in the terminal, not the shared
+# daemon, and --no-daemon conflicts with a wrapper that adds --remote.
+HC_CODEX_CMD = os.environ.get("AGENT_SESSIONS_HC_CODEX_CMD", "codex --no-daemon")
 
 HEAD_LINES = 4000  # enough to reach cwd + the first real user turn
 TAIL_BYTES = 2_000_000  # enough to reach the last user turn
@@ -57,7 +65,7 @@ TICKET_RE = re.compile(r"\b[A-Za-z]{2,5}-\d{1,6}\b")
 ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 # rollout-<ISO-ts-with-dashes>-<uuid>.jsonl — anchor on the trailing UUID, never split("-")
 UUID_RE = re.compile(
-    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", re.I
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(\.zst)?$", re.I
 )
 
 # Turns the CLIs inject that are not the user talking.
@@ -65,7 +73,7 @@ NOISE_PREFIXES = ("<local-command", "<command-", "<task-notification>", "Caveat:
 NOISE_CONTAINS = (
     "local-command-caveat",
     "<environment_context>",
-    "AGENTS.md instructions for",  # Codex injects this as a role=user turn
+    "AGENTS.md instructions",  # Codex injects this as a role=user turn
     "Base directory for this skill:",  # a skill preamble, not the human ask
 )
 
@@ -85,14 +93,25 @@ class Session:
     tickets: list[str] = field(default_factory=list)
     pid: int | None = None  # set when a live process holds this session
     crashed: dict | None = None  # its ~/.claude/sessions entry, when the process crashed
+    model: str | None = None
+    effort: str | None = None  # Codex reasoning effort
+    terminal: dict | None = None  # the herdr app terminal it was lost from
+    title: str | None = None  # Claude's generated title, which herdr shows as the tab name
 
     @property
     def resume_cmd(self) -> str:
         cwd = self.cwd or str(Path.home())
         if self.tool == "claude":
             cwd = _start_cwd(cwd, self.path.parent.name)
-            return f"cd {cwd} && \\\n  {CLAUDE_CMD} --resume {self.sid}"
-        return f"cd {cwd} && \\\n  {CODEX_CMD} resume {self.sid}"
+            model = f" --model {self.model}" if self.model else ""
+            cmd = f"{CLAUDE_CMD}{model} --resume {self.sid}"
+        else:
+            flags = f" -m {self.model}" if self.model else ""
+            flags += f" -c model_reasoning_effort={self.effort}" if self.effort else ""
+            cmd = f"{HC_CODEX_CMD if self.terminal else CODEX_CMD}{flags} resume {self.sid}"
+        if self.terminal:  # type it into the shell the app left in the agent's place
+            return f"hc send {self.terminal['address']} {shlex.quote(f'cd {cwd} && {cmd}')}"
+        return f"cd {cwd} && \\\n  {cmd}"
 
 
 def _start_cwd(cwd: str, project_dir: str) -> str:
@@ -145,9 +164,16 @@ def _iter_json(lines) -> object:
             continue
 
 
+def _open(path: Path) -> io.TextIOBase:
+    if path.suffix == ".zst":
+        raw = zstandard.ZstdDecompressor().stream_reader(path.open("rb"))
+        return io.TextIOWrapper(raw, errors="ignore")
+    return path.open(errors="ignore")
+
+
 def _head(path: Path, limit: int = HEAD_LINES) -> list[str]:
     out = []
-    with path.open(errors="ignore") as fh:
+    with _open(path) as fh:
         for i, line in enumerate(fh):
             if i >= limit:
                 break
@@ -156,6 +182,9 @@ def _head(path: Path, limit: int = HEAD_LINES) -> list[str]:
 
 
 def _tail(path: Path, nbytes: int = TAIL_BYTES) -> list[str]:
+    if path.suffix == ".zst":  # no seeking in a compressed stream
+        with _open(path) as fh:
+            return fh.read()[-nbytes:].splitlines()[1:]
     size = path.stat().st_size
     with path.open("rb") as fh:
         fh.seek(max(0, size - nbytes))
@@ -190,6 +219,14 @@ def _parse(sess: Session) -> Session:
             sess.first = text[:240]
 
     for rec in _iter_json(_tail(sess.path)):
+        if rec.get("type") == "ai-title":
+            sess.title = rec.get("aiTitle") or sess.title
+        if rec.get("type") == "assistant":  # Claude
+            model = (rec.get("message") or {}).get("model") or ""
+            sess.model = model if model.startswith("claude-") else sess.model
+        if rec.get("type") == "turn_context":  # Codex
+            ctx = rec.get("payload") or {}
+            sess.model, sess.effort = ctx.get("model", sess.model), ctx.get("effort", sess.effort)
         if sess.tool == "claude" and rec.get("type") != "user":
             continue
         text = _clean(text_of(rec))
@@ -211,13 +248,13 @@ def _discover(hours: float) -> list[Session]:
                 Session("claude", path.stem, path, st.st_mtime, st.st_size)
             )
 
+    codex: dict[str, Session] = {}
     for root in CODEX_ROOTS:
-        for path in root.rglob("rollout-*.jsonl"):
+        for path in sorted(root.rglob("rollout-*.jsonl*"), key=lambda p: p.suffix != ".zst"):
             st = path.stat()
-            if st.st_mtime < cutoff:
-                continue
-            if m := UUID_RE.search(path.stem):
-                found.append(Session("codex", m.group(1), path, st.st_mtime, st.st_size))
+            if st.st_mtime >= cutoff and (m := UUID_RE.search(path.name)):
+                codex[m.group(1)] = Session("codex", m.group(1), path, st.st_mtime, st.st_size)
+    found += codex.values()
 
     return sorted(found, key=lambda s: s.mtime, reverse=True)
 
@@ -336,20 +373,46 @@ def _herdr() -> list[dict]:
 
 
 def _hc() -> list[dict]:
-    """Agent terminals in the herdr app's core, which `hc ls` prints as JSON when piped."""
+    """Terminals in the herdr app's core, which `hc ls` prints as JSON when piped."""
     try:
         raw = subprocess.run(["hc", "ls"], capture_output=True, text=True, timeout=10).stdout
-        return [t for t in json.loads(raw)["terminals"] if t.get("agent")]
+        return json.loads(raw)["terminals"]
     except Exception:
         return []
+
+
+def _hc_shells(terminals: list[dict]) -> list[dict]:
+    """Terminals running a bare shell, with the names they can be matched by. After a
+    restart the app brings each terminal back in the agent's last folder, with a shell
+    where an agent was that never reported a resume command."""
+    out = []
+    for t in terminals:
+        if t.get("agent") not in ("zsh", "bash", "sh", "fish"):
+            continue
+        try:
+            raw = subprocess.run(["hc", "get", t["address"]], capture_output=True, text=True, timeout=10)
+            labels = json.loads(raw.stdout).get("labels") or {}
+        except Exception:
+            labels = {}
+        tab = (t.get("where") or "").rpartition(" / ")[2]
+        out.append(t | {"names": {t.get("name"), labels.get("mux.name"), tab} - {None, ""}})
+    return out
+
+
+def _codex_names() -> dict[str, str]:
+    names = {}
+    for rec in _iter_json(CODEX_INDEX.read_text().splitlines() if CODEX_INDEX.exists() else []):
+        if isinstance(rec, dict) and rec.get("thread_name"):
+            names[rec["id"]] = rec["thread_name"]
+    return names
 
 
 def _count(path: Path, needle: str) -> int:
     """Stream-count occurrences. Deliberately not shelling out to grep."""
     n, tail = 0, ""
-    with path.open("rb") as fh:
+    with _open(path) as fh:
         while chunk := fh.read(1 << 20):
-            blob = tail + chunk.decode("utf-8", "ignore")
+            blob = tail + chunk
             n += blob.count(needle)
             tail = blob[-len(needle) :] if len(needle) > 1 else ""
     return n
@@ -421,6 +484,27 @@ def list_sessions(
             continue
         s.crashed = info
 
+    # In the herdr app, put each lost agent back in the terminal it was lost from. A
+    # Codex agent counts as lost when a shell's name matches its thread name and it was
+    # last active before this run began, since Codex leaves no crash record.
+    terminals = _hc()
+    shells = _hc_shells(terminals)
+    codex_names = _codex_names() if shells else {}
+    running = {(t.get("where") or "").rpartition(" / ")[2] for t in terminals if t.get("status")}
+    run_start = _run_start()
+    for s in sorted(sessions, key=lambda s: s.tool != "claude"):
+        if s.pid or not shells or (s.tool == "claude" and not s.crashed):
+            continue
+        name = (s.crashed or {}).get("name") or codex_names.get(s.sid)
+        if s.tool == "codex" and (name in running or not (run_start and s.mtime < run_start)):
+            continue  # resumed there without an id, or quit since the restart
+        here = [t for t in shells if t.get("cwd") in {s.cwd, (s.crashed or {}).get("cwd")}]
+        named = [t for t in here if t["names"] & {name, s.title}]
+        if pick := named[:1]:
+            s.terminal = pick[0]
+            s.crashed = s.crashed or {"name": name}
+            shells.remove(pick[0])
+
     if as_json:
         typer.echo(
             json.dumps(
@@ -433,6 +517,7 @@ def list_sessions(
                         "tickets": s.tickets,
                         "pid": s.pid,
                         "crashed": bool(s.crashed),
+                        "terminal": (s.terminal or {}).get("address"),
                         "mtime": s.mtime,
                         "resume": s.resume_cmd.replace("\\\n ", ""),
                     }
@@ -453,10 +538,10 @@ def list_sessions(
             )
         typer.echo("")
 
-    terminals = _hc()
-    if terminals:
+    app_agents = [t for t in terminals if t.get("status")]  # only agents report a status
+    if app_agents:
         typer.echo("LIVE in the herdr app — reattach there, do NOT resume:\n")
-        for t in terminals:
+        for t in app_agents:
             typer.echo(
                 f"  {t['agent']:<12} {t.get('status') or '-':<8} {t['address']:<6} "
                 f"{t.get('where') or t.get('cwd')}"
@@ -495,6 +580,8 @@ def _print_resumable(s: Session) -> None:
     typer.echo(f"  # {named}{_label(s)}{branch} · {_age(s.mtime)} · {s.size / 1e6:.1f} MB")
     if s.last:
         typer.echo(f"  # last: {s.last[:110]}")
+    if s.terminal:
+        typer.echo(f"  # herdr app: lost from {s.terminal['address']} ({s.terminal.get('where')})")
     typer.echo(f"  {s.resume_cmd}\n")
 
 
@@ -540,7 +627,7 @@ def show(
     text_of = _claude_text if s.tool == "claude" else _codex_text
 
     turns = []
-    with s.path.open(errors="ignore") as fh:
+    with _open(s.path) as fh:
         for rec in _iter_json(fh):
             if s.tool == "claude" and rec.get("type") != "user":
                 continue

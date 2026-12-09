@@ -1,6 +1,6 @@
 {
   "name": "agent-sessions",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Find, search, and resume Claude Code and Codex agent sessions after a terminal or multiplexer dies",
   "author": {
     "name": "mexcool"
