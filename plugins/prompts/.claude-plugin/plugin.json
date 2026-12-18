@@ -1,6 +1,6 @@
 {
   "name": "prompts",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "Ticket orchestration, kickoff, PR review and reusable prompts for Claude Code and Codex",
   "author": {
     "name": "mexcool"
