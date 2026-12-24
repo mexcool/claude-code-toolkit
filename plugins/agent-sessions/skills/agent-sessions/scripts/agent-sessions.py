@@ -385,15 +385,20 @@ def _hc_shells(terminals: list[dict]) -> list[dict]:
     """Terminals running a bare shell, with the names they can be matched by. After a
     restart the app brings each terminal back in the agent's last folder, with a shell
     where an agent was that never reported a resume command."""
+    shells = ("zsh", "bash", "sh", "fish")
     out = []
     for t in terminals:
-        if t.get("agent") not in ("zsh", "bash", "sh", "fish"):
+        if t.get("agent") not in shells:
             continue
         try:
             raw = subprocess.run(["hc", "get", t["address"]], capture_output=True, text=True, timeout=10)
-            labels = json.loads(raw.stdout).get("labels") or {}
-        except Exception:
-            labels = {}
+            info = json.loads(raw.stdout)
+            # hc ls still says zsh when a Codex picker is reading the keystrokes.
+            if info["foreground"]["name"] not in shells or info.get("status"):
+                continue
+            labels = info.get("labels") or {}
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+            continue  # no confirmed foreground shell
         tab = (t.get("where") or "").rpartition(" / ")[2]
         out.append(t | {"names": {t.get("name"), labels.get("mux.name"), tab} - {None, ""}})
     return out
