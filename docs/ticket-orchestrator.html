@@ -351,7 +351,7 @@ section{display:flex;flex-direction:column;gap:24px}
   </div>
 </section>
 
-<footer class="foot">Matches the skill in prompts 0.7.5. <a href="https://github.com/mexcool/claude-code-toolkit/tree/main/plugins/prompts/skills/ticket-orchestrator">plugins/prompts/skills/ticket-orchestrator</a>. PROJ-123 is an example ticket.</footer>
+<footer class="foot">Matches the skill in prompts 0.7.6. <a href="https://github.com/mexcool/claude-code-toolkit/tree/main/plugins/prompts/skills/ticket-orchestrator">plugins/prompts/skills/ticket-orchestrator</a>. PROJ-123 is an example ticket.</footer>
 
 </div>
 
@@ -389,7 +389,7 @@ section{display:flex;flex-direction:column;gap:24px}
      b:'The reviewer rechecks only its open findings and what changed, and raises a new finding only if it is must-fix. Each disagreement gets one exchange, then the lead decides. When both workers agree, the lead tells you and lists any open user calls. You have no plan to approve. The lead also decides now whether the blind reviewer and the consequences reviewer join at the PR stage. They do, unless the change is only docs or only tests.',
      p:{lead:W('kickoff agreed, telling you', 'PR-stage reviewers: on'), impl:I('turn ended'), rev:W('K1 resolved ✓', 'K2 conceded ✓', 'Verdict: LGTM')}},
     {st:2, t:'Build, open a draft PR, get CI green', who:['impl'], files:['pr-ready.md'],
-     b:'Only the implementer changes the worktree. It branches from the latest origin/main, writes the code, opens the PR as a draft and waits for green CI. A draft tells your colleagues not to read it yet. pr-ready.md holds the links, the output of each contract check, and any difference from the contract with the reason.',
+     b:'Only the implementer changes the worktree. It branches from the latest origin/main, writes the code, opens the PR as a draft, waits for green CI and runs the repo’s verify skill if it has one. A draft tells your colleagues not to read it yet. pr-ready.md holds the links, the output of each contract check and of verify, and any difference from the contract with the reason.',
      p:{lead:I('waiting on impl'), impl:W('[proj-123-lead] Kickoff agreed. Build it.', '$ git switch -c feat/proj-123', '$ gh pr create --draft', 'CI green ✓', 'wrote pr-ready.md'), rev:I('turn ended')}},
     {st:3, t:'Two more reviewers join', who:['lead','blind','cq'], files:['blind/brief-blind.md','blind/brief-cq.md'],
      b:'The lead splits the reviewer’s pane and starts a second Codex, then splits the implementer’s pane and starts a consequences reviewer on Claude Sonnet. They share a folder with no path to the plan, and each gets its own brief. The blind reviewer is a second opinion that was never anchored on the kickoff. The consequences reviewer has another job: it does not look for bugs.',

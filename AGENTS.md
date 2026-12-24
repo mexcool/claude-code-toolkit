@@ -27,6 +27,10 @@ The plugins are authored for Claude Code, but the **agent-agnostic skills** (see
 
 This repo has no ticket tracker. Commit and PR titles use conventional-commit style (`feat(pr-review): …`, `chore(prompts): …`), not ticket IDs — skip the ticket steps of any global git workflow.
 
+## Verifying changes
+
+There is no CI. Before each commit, run the `verify` skill: [`.claude/skills/verify/SKILL.md`](.claude/skills/verify/SKILL.md), which Codex finds through the link in `.agents/skills`. It is for work on this repo, so it is not in a plugin and `install-codex.sh` does not export it. When a change needs a check the skill lacks, add it there.
+
 ## Merging PRs
 
 Merge as the owner's noreply address, `mexcool@users.noreply.github.com`, for both author and committer. GitHub's merge button and `gh pr merge` can't: they accept only the account's registered emails (`--author-email` with the noreply address fails with "Invalid email address"), and by default they author the squash with a personal address, as #11 and #13 were, which this public repo then shows. So merge from git:
